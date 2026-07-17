@@ -326,6 +326,13 @@ impl WebUi {
         }
     }
 
+    pub fn is_canvas_focused(&self) -> bool {
+        self.document
+            .active_element()
+            .map(|element| element.id() == self.canvas_id)
+            .unwrap_or(false)
+    }
+
     pub fn trigger_load_input_click(&self) {
         if let Some(el) = self.document.get_element_by_id("load-input") {
             if let Ok(input) = el.dyn_into::<HtmlInputElement>() {

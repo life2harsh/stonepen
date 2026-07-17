@@ -284,6 +284,9 @@ impl WebRuntime {
             let ui = Rc::clone(&ui);
             Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
                 let capturing = app.borrow().is_capturing();
+                if !capturing && !ui.is_canvas_focused() {
+                    return;
+                }
                 if capturing {
                     e.prevent_default();
                     let mut a = app.borrow_mut();
@@ -315,11 +318,25 @@ impl WebRuntime {
 
         let on_keyup = {
             let app = Rc::clone(&app);
+            let ui = Rc::clone(&ui);
             Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
+                if !ui.is_canvas_focused() {
+                    return;
+                }
                 app.borrow_mut().on_key_up(&e);
             })
         };
         Self::reg_keyboard(&mut listeners, window.clone().into(), "keyup", on_keyup)?;
+
+        let on_canvas_blur = {
+            let app = Rc::clone(&app);
+            let ui = Rc::clone(&ui);
+            Closure::<dyn FnMut(Event)>::new(move |_e: Event| {
+                app.borrow_mut().on_blur();
+                ui.sync_capture_overlay(&app.borrow());
+            })
+        };
+        Self::reg_generic(&mut listeners, canvas_et.clone(), "blur", on_canvas_blur)?;
 
         let on_blur = {
             let app = Rc::clone(&app);
@@ -645,8 +662,9 @@ impl WebRuntime {
 
         let on_paste = {
             let app = Rc::clone(&app);
+            let ui = Rc::clone(&ui);
             Closure::<dyn FnMut(ClipboardEvent)>::new(move |e: ClipboardEvent| {
-                if is_editing_target(e.target()) {
+                if !ui.is_canvas_focused() || is_editing_target(e.target()) {
                     return;
                 }
                 let clipboard_data = match e.clipboard_data() {

@@ -1356,7 +1356,7 @@ impl StonepenApp {
     fn update_cursor(&self, cursor_str: &str) {
         if let Some(window) = web_sys::window() {
             if let Some(document) = window.document() {
-                if let Some(canvas) = document.get_element_by_id("ink-canvas") {
+                if let Some(canvas) = document.get_element_by_id(&self.canvas_id) {
                     if let Ok(html_canvas) = canvas.dyn_into::<web_sys::HtmlCanvasElement>() {
                         let _ = html_canvas.style().set_property("cursor", cursor_str);
                     }
@@ -1562,7 +1562,7 @@ impl StonepenApp {
                         }
                     }
                 }
-                if let Some(canvas) = document.get_element_by_id("ink-canvas") {
+                if let Some(canvas) = document.get_element_by_id(&self.canvas_id) {
                     let _ = canvas.set_class_name("");
                     if active_tool_name == "pan" {
                         let _ = canvas.class_list().add_1("tool-pan");
