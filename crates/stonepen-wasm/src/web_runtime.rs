@@ -38,6 +38,10 @@ pub struct WebRuntime {
 }
 
 impl WebRuntime {
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.app.borrow_mut().set_read_only(read_only);
+    }
+
     fn reg_pointer(
         listeners: &mut Vec<Listener>,
         target: web_sys::EventTarget,

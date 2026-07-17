@@ -108,6 +108,7 @@ pub struct NudgeState {
 pub struct StylePreviewState {
     pub stroke_ids: Vec<ItemId>,
     pub original_brushes: Vec<Brush>,
+    pub original_geometry: Vec<(u64, BBox, BBox)>,
 }
 
 pub struct StonepenApp {
@@ -129,6 +130,7 @@ pub struct StonepenApp {
     pub status_msg: Option<String>,
     pub paste_generation: u32,
     pub style_preview: Option<StylePreviewState>,
+    pub read_only: bool,
 }
 
 impl StonepenApp {
@@ -187,7 +189,76 @@ impl StonepenApp {
             status_msg: None,
             paste_generation: 0,
             style_preview: None,
+            read_only: false,
         })
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only == read_only {
+            return;
+        }
+        if read_only {
+            self.rollback_transient_input();
+        }
+        self.read_only = read_only;
+        self.refresh_cursor();
+        self.redraw();
+    }
+
+    fn rollback_transient_input(&mut self) {
+        if let Some(state) = self.nudge_state.take() {
+            for (id, start_xf) in state.before_xforms {
+                if let Some(item) = self.session.doc.get_item_mut(id) {
+                    item.set_xform(start_xf);
+                }
+            }
+            self.session.doc.rebuild_runtime();
+        }
+        self.cancel_style_preview();
+
+        let old_state = std::mem::replace(&mut self.input, InputState::Idle);
+        match old_state {
+            InputState::Erasing { erased, .. } => {
+                for (layer_id, idx, item) in erased {
+                    self.session.doc.add_items(layer_id, vec![(idx, item)]);
+                }
+            }
+            InputState::MovingSel { before, .. }
+            | InputState::ScalingSel { before, .. }
+            | InputState::RotatingSel { before, .. } => {
+                for (id, start_xf) in before {
+                    if let Some(item) = self.session.doc.get_item_mut(id) {
+                        item.set_xform(start_xf);
+                    }
+                }
+                self.session.doc.rebuild_runtime();
+            }
+            _ => {}
+        }
+        self.preview_pts.clear();
+        self.lasso_preview.clear();
+        self.temp_pan.reset();
+        self.capture_command = None;
+    }
+
+    pub fn command_mutates_ink(cmd: Command) -> bool {
+        matches!(
+            cmd,
+            Command::Undo
+                | Command::Redo
+                | Command::DeleteSelection
+                | Command::DuplicateSelection
+                | Command::Cut
+                | Command::Paste
+                | Command::NudgeLeft
+                | Command::NudgeRight
+                | Command::NudgeUp
+                | Command::NudgeDown
+                | Command::BringForward
+                | Command::SendBackward
+                | Command::BringToFront
+                | Command::SendToBack
+        )
     }
 
     pub fn should_start_gesture(
@@ -223,6 +294,15 @@ impl StonepenApp {
         self.commit_nudge();
         e.prevent_default();
         let pi = PointerInput::from_event(e, &self.canvas);
+        if self.read_only {
+            self.input = InputState::Panning {
+                ptr_id: pi.id,
+                last_sx: pi.x,
+                last_sy: pi.y,
+            };
+            self.redraw();
+            return true;
+        }
         let mut gesture_started = false;
         match self.effective_tool() {
             Tool::Pen | Tool::Pencil | Tool::Highlighter => {
@@ -1001,6 +1081,9 @@ impl StonepenApp {
     }
 
     pub fn commit_nudge(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(state) = self.nudge_state.take() {
             let mut item_ids = Vec::new();
             let mut before_xfs = Vec::new();
@@ -1025,6 +1108,9 @@ impl StonepenApp {
     }
 
     pub fn execute_nudge(&mut self, cmd: Command, shift: bool) {
+        if self.read_only {
+            return;
+        }
         if !matches!(
             cmd,
             Command::NudgeLeft | Command::NudgeRight | Command::NudgeUp | Command::NudgeDown
@@ -1224,6 +1310,9 @@ impl StonepenApp {
     }
 
     pub fn action_undo(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.commit_nudge();
         self.session.undo();
         self.update_status();
@@ -1231,6 +1320,9 @@ impl StonepenApp {
     }
 
     pub fn action_redo(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.commit_nudge();
         self.session.redo();
         self.update_status();
@@ -1238,6 +1330,9 @@ impl StonepenApp {
     }
 
     pub fn action_clear(&mut self) {
+        if self.read_only {
+            return;
+        }
         self.commit_nudge();
         self.session.clear_active_layer();
         self.update_status();
@@ -1248,9 +1343,12 @@ impl StonepenApp {
         self.commit_nudge();
         match self.session.export_json() {
             Ok(json) => {
-                let _ = trigger_download("drawing.stonepen.json", &json, "application/json");
-                self.session.last_saved_rev = self.session.rev;
-                self.session.dirty = false;
+                let downloaded =
+                    trigger_download("drawing.stonepen.json", &json, "application/json").is_ok();
+                if downloaded && !self.read_only {
+                    self.session.last_saved_rev = self.session.rev;
+                    self.session.dirty = false;
+                }
                 self.update_status();
             }
             Err(e) => web_sys::console::error_1(&JsValue::from_str(&format!("{e}"))),
@@ -1258,45 +1356,51 @@ impl StonepenApp {
     }
 
     pub fn action_load(&mut self, json: &str) {
-        match InkSession::import_json(json) {
-            Ok(mut new_session) => {
-                self.reset_transient_input();
-                self.nudge_state = None;
-                self.input = InputState::Idle;
-                self.preview_pts.clear();
-                self.lasso_preview.clear();
-                self.temp_pan.reset();
-                self.capture_command = None;
-
-                let old_tool = self.session.active_tool.clone();
-                let old_brush = self.session.active_brush.clone();
-                new_session.active_tool = old_tool;
-                new_session.active_brush = old_brush;
-                self.session = new_session;
-
-                let tool_name = match self.session.active_tool {
-                    Tool::Pen => "pen",
-                    Tool::Pencil => "pencil",
-                    Tool::Highlighter => "highlighter",
-                    Tool::StrokeEraser => "eraser",
-                    Tool::Lasso => "lasso",
-                    Tool::Select => "select",
-                    Tool::Pan => "pan",
-                };
-                self.sync_tool_ui(tool_name);
-                self.sync_brush_controls();
-
-                if let Ok(ui) = WebUi::new(&self.canvas_id) {
-                    ui.sync_capture_overlay(self);
-                }
-
-                self.update_status();
-                self.redraw();
-            }
-            Err(e) => {
-                web_sys::console::error_1(&JsValue::from_str(&format!("{e}")));
-            }
+        if self.read_only {
+            return;
         }
+        if let Err(error) = self.load_json(json) {
+            web_sys::console::error_1(&error);
+        }
+    }
+
+    pub fn load_json(&mut self, json: &str) -> Result<(), JsValue> {
+        let mut new_session =
+            InkSession::import_json(json).map_err(|error| crate::make_err(&format!("{error}")))?;
+        self.cancel_style_preview();
+        self.reset_transient_input();
+        self.nudge_state = None;
+        self.input = InputState::Idle;
+        self.preview_pts.clear();
+        self.lasso_preview.clear();
+        self.temp_pan.reset();
+        self.capture_command = None;
+
+        let old_tool = self.session.active_tool.clone();
+        let old_brush = self.session.active_brush.clone();
+        new_session.active_tool = old_tool;
+        new_session.active_brush = old_brush;
+        self.session = new_session;
+
+        let tool_name = match self.session.active_tool {
+            Tool::Pen => "pen",
+            Tool::Pencil => "pencil",
+            Tool::Highlighter => "highlighter",
+            Tool::StrokeEraser => "eraser",
+            Tool::Lasso => "lasso",
+            Tool::Select => "select",
+            Tool::Pan => "pan",
+        };
+        self.sync_tool_ui(tool_name);
+        self.sync_brush_controls();
+
+        if let Ok(ui) = WebUi::new(&self.canvas_id) {
+            ui.sync_capture_overlay(self);
+        }
+
+        self.update_status();
+        self.redraw();
+        Ok(())
     }
 
     fn reset_trans_state(&mut self) {
@@ -1414,6 +1518,9 @@ impl StonepenApp {
 
     pub fn dispatch_command(&mut self, cmd: Command) {
         if self.capture_command.is_some() {
+            return;
+        }
+        if self.read_only && Self::command_mutates_ink(cmd) {
             return;
         }
         if self.nudge_state.is_some() {
@@ -1735,6 +1842,9 @@ impl StonepenApp {
     }
 
     pub fn paste_image(&mut self, bytes: &[u8], mime: &str, width_px: u32, height_px: u32) {
+        if self.read_only {
+            return;
+        }
         self.commit_nudge();
         let asset_id = AssetId::new();
         let asset = ImageAsset {
@@ -1995,6 +2105,9 @@ impl StonepenApp {
     }
 
     pub fn set_selection_width_preview(&mut self, w: f32) {
+        if self.read_only {
+            return;
+        }
         self.ensure_style_preview();
         let ids = if let Some(ref preview) = self.style_preview {
             preview.stroke_ids.clone()
@@ -2020,6 +2133,9 @@ impl StonepenApp {
     }
 
     pub fn set_selection_color_preview(&mut self, r: u8, g: u8, b: u8) {
+        if self.read_only {
+            return;
+        }
         self.ensure_style_preview();
         let ids = if let Some(ref preview) = self.style_preview {
             preview.stroke_ids.clone()
@@ -2045,6 +2161,9 @@ impl StonepenApp {
     }
 
     pub fn ensure_style_preview(&mut self) {
+        if self.read_only {
+            return;
+        }
         if self.style_preview.is_none() {
             let sel_strokes: Vec<ItemId> = self
                 .session
@@ -2060,15 +2179,26 @@ impl StonepenApp {
                 .iter()
                 .map(|&id| self.session.doc.get_stroke(id).unwrap().brush.clone())
                 .collect();
+            let original_geometry = sel_strokes
+                .iter()
+                .map(|&id| {
+                    let stroke = self.session.doc.get_stroke(id).unwrap();
+                    (stroke.geom_rev, stroke.local_bbox, stroke.world_bbox)
+                })
+                .collect();
 
             self.style_preview = Some(StylePreviewState {
                 stroke_ids: sel_strokes,
                 original_brushes,
+                original_geometry,
             });
         }
     }
 
     pub fn commit_style_preview(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(preview) = self.style_preview.take() {
             let mut current_brushes = Vec::new();
             let mut changed = false;
@@ -2101,9 +2231,9 @@ impl StonepenApp {
             for (i, &id) in preview.stroke_ids.iter().enumerate() {
                 if let Some(stroke) = self.session.doc.get_stroke_mut(id) {
                     stroke.brush = preview.original_brushes[i].clone();
-                    stroke.geom_rev += 1;
-                    stroke.recompute_local_bbox();
-                    stroke.recompute_world_bbox();
+                    stroke.geom_rev = preview.original_geometry[i].0;
+                    stroke.local_bbox = preview.original_geometry[i].1;
+                    stroke.world_bbox = preview.original_geometry[i].2;
                 }
             }
             self.session.doc.rebuild_runtime();

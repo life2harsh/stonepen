@@ -45,8 +45,7 @@ impl StonepenHandle {
 
     pub fn load_json(&mut self, json: &str) -> Result<(), JsValue> {
         if let Some(ref mut runtime) = self.runtime {
-            runtime.app.borrow_mut().action_load(json);
-            Ok(())
+            runtime.app.borrow_mut().load_json(json)
         } else {
             Err(make_err("Stonepen handle is destroyed"))
         }
@@ -74,6 +73,12 @@ impl StonepenHandle {
     pub fn redo(&mut self) {
         if let Some(ref mut runtime) = self.runtime {
             runtime.app.borrow_mut().action_redo();
+        }
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.set_read_only(read_only);
         }
     }
 
@@ -141,12 +146,43 @@ mod tests {
         assert!(handle.export_json().is_err());
         handle.undo();
         handle.redo();
+        handle.set_read_only(true);
+        handle.set_read_only(false);
         handle.set_tool("pen");
         handle.set_brush_width(5.0);
         handle.set_brush_color(255, 0, 0);
         handle.resize();
         handle.redraw();
         assert!(!handle.is_dirty());
+    }
+
+    #[test]
+    fn test_read_only_command_mutation_policy() {
+        use crate::app::StonepenApp;
+        use stonepen_core::shortcuts::Command;
+
+        for cmd in [
+            Command::Undo,
+            Command::Redo,
+            Command::DeleteSelection,
+            Command::DuplicateSelection,
+            Command::Cut,
+            Command::Paste,
+            Command::NudgeLeft,
+            Command::BringToFront,
+        ] {
+            assert!(StonepenApp::command_mutates_ink(cmd), "{cmd:?}");
+        }
+        for cmd in [
+            Command::ToolPen,
+            Command::ToolPan,
+            Command::SelectAll,
+            Command::ClearSelection,
+            Command::Copy,
+            Command::HoldPan,
+        ] {
+            assert!(!StonepenApp::command_mutates_ink(cmd), "{cmd:?}");
+        }
     }
 
     #[test]
