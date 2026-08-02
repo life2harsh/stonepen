@@ -1,6 +1,7 @@
 pub mod bbox;
 pub mod brush;
 pub mod clipboard;
+pub mod collaboration;
 pub mod color;
 pub mod doc;
 pub mod export_json;
@@ -12,6 +13,7 @@ pub mod item;
 pub mod layer;
 pub mod ops;
 pub mod point;
+pub mod preview;
 pub mod resample;
 pub mod runtime;
 pub mod sel;
@@ -26,6 +28,10 @@ pub mod xform;
 pub use bbox::BBox;
 pub use brush::{stroke_w, Brush, BrushKind};
 pub use clipboard::{ClipboardBundle, ClipboardItemRecord};
+pub use collaboration::{
+    apply_opaque_update, new_opaque_document, project_opaque_snapshot, snapshot_from_legacy_json,
+    ActorId, CollaborationDoc, CollaborationError, TransactionId,
+};
 pub use color::ColorRgba;
 pub use doc::{InkBackground, InkDoc};
 pub use geom::{
@@ -36,6 +42,7 @@ pub use item::{ImageAsset, InkImage, InkItem};
 pub use layer::InkLayer;
 pub use ops::{InkOp, InkTx, UndoRedo};
 pub use point::{InkPoint, Point2, PointerKind, Vec2};
+pub use preview::{LocalPreview, PreviewError, RemotePreview, RemotePreviews};
 pub use runtime::InkRuntime;
 pub use sel::{
     apply_selection_hits, lasso_query, lasso_select, rect_query, select_rect, SelectionIntent,

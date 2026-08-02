@@ -6,6 +6,7 @@ use stonepen_core::doc::{InkBackground, InkDoc};
 use stonepen_core::ids::{AssetId, StrokeId};
 use stonepen_core::item::InkItem;
 use stonepen_core::point::{InkPoint, Point2};
+use stonepen_core::preview::RemotePreviews;
 use stonepen_core::session::InkSession;
 use stonepen_core::stroke::InkStroke;
 use stonepen_core::viewport::Viewport;
@@ -80,6 +81,7 @@ impl Renderer {
         vp: &Viewport,
         preview: &[InkPoint],
         preview_xform: stonepen_core::xform::Xform2D,
+        remote_previews: &RemotePreviews,
         lasso_poly: &[Point2],
         marquee_rect: Option<stonepen_core::bbox::BBox>,
         canvas_w: f64,
@@ -101,6 +103,7 @@ impl Renderer {
         if !preview.is_empty() {
             self.draw_preview(preview, preview_xform, &session.active_brush, vp);
         }
+        self.draw_remote_previews(remote_previews, vp);
         if !lasso_poly.is_empty() {
             self.draw_lasso(lasso_poly, vp);
         }
@@ -416,6 +419,35 @@ impl Renderer {
         vp: &Viewport,
     ) {
         self.draw_pts(pts, brush, xform, vp, None);
+    }
+
+    fn draw_remote_previews(&self, previews: &RemotePreviews, vp: &Viewport) {
+        for preview in previews.values() {
+            if !preview.points.is_empty() {
+                self.draw_pts(
+                    &preview.points,
+                    &preview.brush,
+                    stonepen_core::xform::Xform2D::identity(),
+                    vp,
+                    None,
+                );
+            }
+            if let Some(pointer) = preview.pointer {
+                let screen = vp.world_to_screen(pointer);
+                let color = &preview.brush.color;
+                self.ctx
+                    .set_fill_style_str(&format!("rgba({},{},{},0.85)", color.r, color.g, color.b));
+                self.ctx.begin_path();
+                let _ = self.ctx.arc(
+                    screen.x as f64,
+                    screen.y as f64,
+                    3.5,
+                    0.0,
+                    std::f64::consts::TAU,
+                );
+                self.ctx.fill();
+            }
+        }
     }
 
     fn draw_lasso(&self, poly: &[Point2], vp: &Viewport) {

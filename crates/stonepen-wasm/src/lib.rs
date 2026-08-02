@@ -64,6 +64,153 @@ impl StonepenHandle {
         }
     }
 
+    pub fn collaboration_snapshot(&self) -> Result<Vec<u8>, JsValue> {
+        if let Some(ref runtime) = self.runtime {
+            let app = runtime.app.borrow();
+            if !app.collaboration_is_synced() {
+                return Err(make_err(
+                    "legacy edits must be saved or reloaded before taking a collaboration snapshot",
+                ));
+            }
+            app.collaboration
+                .snapshot()
+                .map_err(|error| make_err(&error.to_string()))
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn set_collaboration_actor(&mut self, actor: &[u8]) -> Result<(), JsValue> {
+        let bytes: [u8; 16] = actor
+            .try_into()
+            .map_err(|_| make_err("collaboration actor must be 16 bytes"))?;
+        if let Some(ref mut runtime) = self.runtime {
+            runtime
+                .app
+                .borrow_mut()
+                .set_collaboration_actor(stonepen_core::ActorId::from_bytes(bytes))
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn collaboration_state_vector(&self) -> Result<Vec<u8>, JsValue> {
+        if let Some(ref runtime) = self.runtime {
+            runtime
+                .app
+                .borrow()
+                .collaboration
+                .state_vector()
+                .map_err(|error| make_err(&error.to_string()))
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn take_local_update(&mut self) -> Result<Vec<u8>, JsValue> {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime
+                .app
+                .borrow_mut()
+                .collaboration
+                .take_local_update()
+                .map_err(|error| make_err(&error.to_string()))
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn take_local_preview(&mut self) -> Result<Vec<u8>, JsValue> {
+        if let Some(ref mut runtime) = self.runtime {
+            Ok(runtime.app.borrow_mut().local_preview.take())
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn apply_remote_preview(
+        &mut self,
+        participant: &[u8],
+        session: &[u8],
+        preview: &[u8],
+        now_ms: f64,
+    ) -> Result<bool, JsValue> {
+        if let Some(ref mut runtime) = self.runtime {
+            let changed = runtime
+                .app
+                .borrow_mut()
+                .remote_previews
+                .apply(participant, session, preview, now_ms)
+                .map_err(|error| make_err(&error.to_string()))?;
+            if changed {
+                runtime.request_preview_redraw();
+            }
+            Ok(changed)
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn remove_remote_preview(&mut self, participant: &[u8], session: &[u8]) -> bool {
+        let Some(ref mut runtime) = self.runtime else {
+            return false;
+        };
+        let changed = runtime
+            .app
+            .borrow_mut()
+            .remote_previews
+            .remove(participant, session);
+        if changed {
+            runtime.request_preview_redraw();
+        }
+        changed
+    }
+
+    pub fn expire_remote_previews(&mut self, now_ms: f64, ttl_ms: f64) -> bool {
+        let Some(ref mut runtime) = self.runtime else {
+            return false;
+        };
+        let changed = runtime
+            .app
+            .borrow_mut()
+            .remote_previews
+            .expire(now_ms, ttl_ms);
+        if changed {
+            runtime.request_preview_redraw();
+        }
+        changed
+    }
+
+    pub fn clear_remote_previews(&mut self) -> bool {
+        let Some(ref mut runtime) = self.runtime else {
+            return false;
+        };
+        let changed = runtime.app.borrow_mut().remote_previews.clear();
+        if changed {
+            runtime.request_preview_redraw();
+        }
+        changed
+    }
+
+    pub fn apply_collaboration_update(&mut self, update: &[u8]) -> Result<(), JsValue> {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().apply_collaboration_update(update)
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
+    pub fn load_collaboration_snapshot(&mut self, snapshot: &[u8]) -> Result<(), JsValue> {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime
+                .app
+                .borrow_mut()
+                .load_collaboration_snapshot(snapshot)
+        } else {
+            Err(make_err("Stonepen handle is destroyed"))
+        }
+    }
+
     pub fn undo(&mut self) {
         if let Some(ref mut runtime) = self.runtime {
             runtime.app.borrow_mut().action_undo();
@@ -144,6 +291,20 @@ mod tests {
         let mut handle = StonepenHandle { runtime: None };
         assert!(handle.load_json("{}").is_err());
         assert!(handle.export_json().is_err());
+        assert!(handle.collaboration_snapshot().is_err());
+        assert!(handle.set_collaboration_actor(&[0; 16]).is_err());
+        assert!(handle.set_collaboration_actor(&[0; 15]).is_err());
+        assert!(handle.collaboration_state_vector().is_err());
+        assert!(handle.take_local_update().is_err());
+        assert!(handle.take_local_preview().is_err());
+        assert!(handle
+            .apply_remote_preview(b"participant", b"session", b"preview", 0.0)
+            .is_err());
+        assert!(!handle.remove_remote_preview(b"participant", b"session"));
+        assert!(!handle.expire_remote_previews(10.0, 5.0));
+        assert!(!handle.clear_remote_previews());
+        assert!(handle.apply_collaboration_update(&[]).is_err());
+        assert!(handle.load_collaboration_snapshot(&[]).is_err());
         handle.undo();
         handle.redo();
         handle.set_read_only(true);
@@ -236,6 +397,7 @@ mod tests {
         use crate::app::{InputState, StonepenApp};
         let drawing_state = InputState::Drawing {
             ptr_id: 42,
+            stroke_id: StrokeId::new(),
             builder: stonepen_core::stroke::StrokeBuilder::new(Brush::default_pen()),
             parent_id: None,
             parent_xform_inv: None,

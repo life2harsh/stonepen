@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::closure::Closure;
@@ -35,9 +35,38 @@ pub struct WebRuntime {
     listeners: Vec<Listener>,
     resize_observer: Option<ResizeObserver>,
     _resize_cb: Option<Closure<dyn FnMut(js_sys::Array)>>,
+    preview_frame_pending: Rc<Cell<bool>>,
+    alive: Rc<Cell<bool>>,
 }
 
 impl WebRuntime {
+    pub fn request_preview_redraw(&self) {
+        if self.preview_frame_pending.replace(true) {
+            return;
+        }
+        let app = Rc::clone(&self.app);
+        let pending = Rc::clone(&self.preview_frame_pending);
+        let alive = Rc::clone(&self.alive);
+        let callback = Closure::once_into_js(move || {
+            pending.set(false);
+            if alive.get() {
+                app.borrow().redraw();
+            }
+        });
+        let Some(window) = web_sys::window() else {
+            self.preview_frame_pending.set(false);
+            return;
+        };
+        if window
+            .request_animation_frame(callback.unchecked_ref())
+            .is_err()
+        {
+            let _ = callback
+                .unchecked_ref::<js_sys::Function>()
+                .call0(&JsValue::NULL);
+        }
+    }
+
     pub fn set_read_only(&mut self, read_only: bool) {
         self.app.borrow_mut().set_read_only(read_only);
     }
@@ -971,10 +1000,13 @@ impl WebRuntime {
             listeners,
             resize_observer: Some(resize_observer),
             _resize_cb: Some(resize_cb),
+            preview_frame_pending: Rc::new(Cell::new(false)),
+            alive: Rc::new(Cell::new(true)),
         })
     }
 
     pub fn destroy(&mut self) {
+        self.alive.set(false);
         for listener in self.listeners.drain(..) {
             listener.remove();
         }
