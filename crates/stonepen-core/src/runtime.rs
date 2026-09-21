@@ -33,4 +33,11 @@ pub struct InkRuntime {
     pub sel_items: std::collections::HashSet<ItemId>,
     pub render_cache: RenderCache,
     pub dirty_regions: Vec<BBox>,
+    pub generation: u64,
+}
+
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

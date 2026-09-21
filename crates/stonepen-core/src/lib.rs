@@ -29,8 +29,9 @@ pub use bbox::BBox;
 pub use brush::{stroke_w, Brush, BrushKind};
 pub use clipboard::{ClipboardBundle, ClipboardItemRecord};
 pub use collaboration::{
-    apply_opaque_update, new_opaque_document, project_opaque_snapshot, snapshot_from_legacy_json,
-    ActorId, CollaborationDoc, CollaborationError, TransactionId,
+    apply_opaque_update, compose_framed_document, new_opaque_document, new_seeded_opaque_document,
+    project_opaque_snapshot, snapshot_from_legacy_json, ActorId, CollaborationDoc,
+    CollaborationError, TransactionId,
 };
 pub use color::ColorRgba;
 pub use doc::{InkBackground, InkDoc};
@@ -1354,9 +1355,16 @@ mod tests {
         let restored_stroke = restored.doc.get_stroke(kid_id).unwrap();
         assert_eq!(restored_stroke.parent_id, Some(img_id));
 
-        let bad_json = json.replace(
+        // A parent that is not an item names a host frame and is valid.
+        let framed_json = json.replace(
             &format!("\"parent_id\":\"{}\"", img_id.0),
             &format!("\"parent_id\":\"{}\"", ItemId::new().0),
+        );
+        assert!(InkSession::import_json(&framed_json).is_ok());
+
+        let bad_json = json.replace(
+            &format!("\"parent_id\":\"{}\"", img_id.0),
+            &format!("\"parent_id\":\"{}\"", kid_id.0),
         );
         assert!(InkSession::import_json(&bad_json).is_err());
     }

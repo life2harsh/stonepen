@@ -10,11 +10,15 @@ use thiserror::Error;
 
 use crate::brush::Brush;
 use crate::ids::{ItemId, StrokeId};
-use crate::point::{InkPoint, Point2};
+use crate::point::{InkPoint, Point2, PointerKind};
 use crate::xform::Xform2D;
 
 const MAGIC: &[u8; 4] = b"SPPV";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// Points a stroke update carries: the newest ones only, so an update stays
+/// small however long the stroke grows. Receivers splice them in at `from`,
+/// and the overlap lets a few lost updates go unnoticed.
+const TAIL_POINTS: usize = 24;
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_POINTS: usize = 16_384;
 
@@ -28,6 +32,58 @@ pub enum PreviewError {
     UnsupportedVersion(u8),
 }
 
+/// An `InkPoint` as a bare array, rounded to what a preview can show.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct WirePoint(f32, f32, f64, f32, f32, f32, f32, PointerKind);
+
+fn round_to(value: f32, step: f32) -> f32 {
+    (value / step).round() * step
+}
+
+impl From<&InkPoint> for WirePoint {
+    fn from(point: &InkPoint) -> Self {
+        Self(
+            round_to(point.x, 0.01),
+            round_to(point.y, 0.01),
+            (point.t_ms * 10.0).round() / 10.0,
+            round_to(point.press, 0.001),
+            round_to(point.tilt_x, 0.1),
+            round_to(point.tilt_y, 0.1),
+            round_to(point.twist, 0.1),
+            point.pointer_type,
+        )
+    }
+}
+
+impl From<WirePoint> for InkPoint {
+    fn from(WirePoint(x, y, t_ms, press, tilt_x, tilt_y, twist, pointer_type): WirePoint) -> Self {
+        Self {
+            x,
+            y,
+            t_ms,
+            press,
+            tilt_x,
+            tilt_y,
+            twist,
+            pointer_type,
+        }
+    }
+}
+
+fn to_wire(points: &[InkPoint]) -> Vec<WirePoint> {
+    points.iter().map(WirePoint::from).collect()
+}
+
+fn from_wire(points: Vec<WirePoint>) -> Vec<InkPoint> {
+    points.into_iter().map(InkPoint::from).collect()
+}
+
+/// The newest points of a stroke and where they start in it.
+fn tail(points: &[InkPoint]) -> (u32, Vec<WirePoint>) {
+    let from = points.len().saturating_sub(TAIL_POINTS);
+    (from as u32, to_wire(&points[from..]))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum PreviewEvent {
     Pointer {
@@ -39,15 +95,17 @@ enum PreviewEvent {
         parent_id: Option<ItemId>,
         parent_xform: Xform2D,
         brush: Brush,
-        points: Vec<InkPoint>,
+        points: Vec<WirePoint>,
     },
     Points {
         stroke_id: StrokeId,
-        points: Vec<InkPoint>,
+        from: u32,
+        points: Vec<WirePoint>,
     },
     End {
         stroke_id: StrokeId,
-        points: Vec<InkPoint>,
+        from: u32,
+        points: Vec<WirePoint>,
     },
     Cancel,
 }
@@ -95,7 +153,7 @@ impl LocalPreview {
             parent_id,
             parent_xform,
             brush,
-            points,
+            points: to_wire(&points),
         })?;
         self.urgent.push_back(bytes);
         Ok(())
@@ -109,7 +167,12 @@ impl LocalPreview {
         if self.active_gesture.is_none() {
             return Ok(());
         }
-        self.coalesced = Some(self.encode(PreviewEvent::Points { stroke_id, points })?);
+        let (from, points) = tail(&points);
+        self.coalesced = Some(self.encode(PreviewEvent::Points {
+            stroke_id,
+            from,
+            points,
+        })?);
         Ok(())
     }
 
@@ -118,7 +181,12 @@ impl LocalPreview {
             return Ok(());
         }
         self.coalesced = None;
-        let bytes = self.encode(PreviewEvent::End { stroke_id, points })?;
+        let (from, points) = tail(&points);
+        let bytes = self.encode(PreviewEvent::End {
+            stroke_id,
+            from,
+            points,
+        })?;
         self.urgent.push_back(bytes);
         self.active_gesture = None;
         Ok(())
@@ -186,6 +254,19 @@ impl RemotePreviews {
         }) {
             return Ok(false);
         }
+        // An update that overtook its stroke's start (unreliable transports
+        // reorder) must not shut that start out when it arrives.
+        if let PreviewEvent::Points { stroke_id, .. } | PreviewEvent::End { stroke_id, .. } =
+            &envelope.event
+        {
+            if self
+                .entries
+                .get(&key)
+                .is_none_or(|preview| preview.stroke_id != Some(*stroke_id))
+            {
+                return Ok(false);
+            }
+        }
         self.watermarks
             .insert(key.clone(), (envelope.gesture, envelope.sequence));
         match envelope.event {
@@ -209,8 +290,9 @@ impl RemotePreviews {
                 parent_id: _,
                 parent_xform,
                 brush,
-                mut points,
+                points,
             } => {
+                let mut points = from_wire(points);
                 for point in &mut points {
                     let world = parent_xform.apply(Point2::new(point.x, point.y));
                     point.x = world.x;
@@ -230,8 +312,17 @@ impl RemotePreviews {
                 );
                 Ok(true)
             }
-            PreviewEvent::Points { stroke_id, points }
-            | PreviewEvent::End { stroke_id, points } => {
+            PreviewEvent::Points {
+                stroke_id,
+                from,
+                points,
+            }
+            | PreviewEvent::End {
+                stroke_id,
+                from,
+                points,
+            } => {
+                let points = from_wire(points);
                 validate_points(&points)?;
                 let Some(preview) = self.entries.get_mut(&key) else {
                     return Ok(false);
@@ -239,8 +330,15 @@ impl RemotePreviews {
                 if preview.stroke_id != Some(stroke_id) {
                     return Ok(false);
                 }
-                preview.pointer = points.last().map(|point| Point2::new(point.x, point.y));
-                preview.points = points;
+                // Keep what came before `from`; after a gap the stroke just
+                // joins up straight until its durable version lands.
+                preview.points.truncate(from as usize);
+                preview.points.extend(points);
+                preview.points.truncate(MAX_POINTS);
+                preview.pointer = preview
+                    .points
+                    .last()
+                    .map(|point| Point2::new(point.x, point.y));
                 preview.sequence = envelope.sequence;
                 preview.received_at_ms = now_ms;
                 Ok(true)
@@ -333,13 +431,16 @@ fn validate_event(event: &PreviewEvent) -> Result<(), PreviewError> {
             ..
         } => {
             if valid_xform(*parent_xform) && valid_brush(brush) {
-                validate_points(points)
+                validate_points(&from_wire(points.clone()))
             } else {
                 Err(PreviewError::InvalidPayload)
             }
         }
-        PreviewEvent::Points { points, .. } | PreviewEvent::End { points, .. } => {
-            validate_points(points)
+        PreviewEvent::Points { from, points, .. } | PreviewEvent::End { from, points, .. } => {
+            if *from as usize > MAX_POINTS {
+                return Err(PreviewError::InvalidPayload);
+            }
+            validate_points(&from_wire(points.clone()))
         }
         PreviewEvent::Cancel => Ok(()),
     }
@@ -439,6 +540,54 @@ mod tests {
         );
         assert!(remote.remove_durable(stroke));
         assert_eq!(remote.len(), 0);
+    }
+
+    #[test]
+    fn long_strokes_send_small_updates_that_survive_loss_and_reordering() {
+        let mut local = LocalPreview::default();
+        let mut remote = RemotePreviews::default();
+        let stroke = StrokeId::new();
+        let points = |n: usize| (1..=n).map(|i| point(i as f32)).collect::<Vec<_>>();
+        local
+            .begin(
+                stroke,
+                None,
+                Xform2D::identity(),
+                Brush::default_pen(),
+                points(1),
+            )
+            .unwrap();
+        let begin = local.take();
+
+        // An update overtakes the start; the start still lands after it.
+        local.points(stroke, points(10)).unwrap();
+        let early = local.take();
+        assert!(!remote.apply(b"a", b"s", &early, 1.0).unwrap());
+        assert!(remote.apply(b"a", b"s", &begin, 2.0).unwrap());
+        assert!(remote.apply(b"a", b"s", &early, 3.0).unwrap());
+        assert_eq!(remote.values().next().unwrap().points.len(), 10);
+
+        // Updates stay small, and a lost one is covered by the next.
+        let mut sizes = Vec::new();
+        for n in [100, 110, 2000] {
+            local.points(stroke, points(n)).unwrap();
+            let bytes = local.take();
+            sizes.push(bytes.len());
+            if n != 100 {
+                remote.apply(b"a", b"s", &bytes, 4.0).unwrap();
+            }
+        }
+        assert!(sizes.iter().all(|size| *size < 1600), "{sizes:?}");
+        let preview = remote.values().next().unwrap();
+        assert_eq!(preview.points.last().unwrap().x, 2000.0);
+        assert_eq!(preview.points[9].x, 10.0);
+
+        local.end(stroke, points(2001)).unwrap();
+        remote.apply(b"a", b"s", &local.take(), 5.0).unwrap();
+        assert_eq!(
+            remote.values().next().unwrap().points.last().unwrap().x,
+            2001.0
+        );
     }
 
     #[test]

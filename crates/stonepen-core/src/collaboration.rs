@@ -18,7 +18,8 @@ use crate::item::InkItem;
 use crate::stroke::InkStroke;
 use crate::xform::Xform2D;
 
-const WIRE_VERSION: u8 = 1;
+const WIRE_VERSION: u8 = 2;
+const JSON_WIRE_VERSION: u8 = 1;
 const UPDATE_MAGIC: &[u8; 4] = b"SPCU";
 const SNAPSHOT_MAGIC: &[u8; 4] = b"SPCS";
 const VECTOR_MAGIC: &[u8; 4] = b"SPCV";
@@ -137,6 +138,7 @@ struct StateVectorEnvelope {
 
 /// Stonepen's private collaboration state. The projected document remains a
 /// regular `InkDoc`, so rendering and editing semantics stay Stonepen-owned.
+#[derive(Clone)]
 pub struct CollaborationDoc {
     actor: ActorId,
     next_sequence: u64,
@@ -205,6 +207,11 @@ impl CollaborationDoc {
 
     pub fn actor_id(&self) -> ActorId {
         self.actor
+    }
+
+    pub fn projection_json(&self) -> Result<String, CollaborationError> {
+        serialize_doc(&self.projected)
+            .map_err(|error| CollaborationError::LegacyDocument(error.to_string()))
     }
 
     pub fn document(&self) -> &InkDoc {
@@ -444,8 +451,8 @@ impl CollaborationDoc {
             .flat_map(|layer| layer.items.iter().map(InkItem::id))
             .collect();
         let mut added_ids = HashSet::new();
-
-        for transaction in active.clone() {
+        let mut placing = Vec::new();
+        for transaction in self.transactions.values() {
             if let CollaborationOp::AddStroke {
                 layer_id,
                 after,
@@ -455,14 +462,47 @@ impl CollaborationDoc {
                 if base_ids.contains(&stroke.id) || !added_ids.insert(stroke.id) {
                     continue;
                 }
+                placing.push((*layer_id, *after, stroke));
+            }
+        }
+        loop {
+            let waiting = placing.len();
+            placing.retain(|(layer_id, after, stroke)| {
                 let Some(layer) = doc.layers.iter_mut().find(|layer| layer.id == *layer_id) else {
-                    continue;
+                    return false;
                 };
-                let index = after
-                    .and_then(|id| layer.items.iter().position(|item| item.id() == id))
-                    .map(|index| index + 1)
-                    .unwrap_or(layer.items.len());
-                layer.items.insert(index, InkItem::Stroke(stroke.clone()));
+                let index = match after {
+                    Some(id) => match layer.items.iter().position(|item| item.id() == *id) {
+                        Some(index) => index + 1,
+                        None => return true,
+                    },
+                    None => layer.items.len(),
+                };
+                layer
+                    .items
+                    .insert(index, InkItem::Stroke((*stroke).clone()));
+                false
+            });
+            if placing.is_empty() || placing.len() == waiting {
+                break;
+            }
+        }
+        for (layer_id, _, stroke) in placing {
+            if let Some(layer) = doc.layers.iter_mut().find(|layer| layer.id == layer_id) {
+                layer.items.push(InkItem::Stroke(stroke.clone()));
+            }
+        }
+        let kept: HashSet<ItemId> = active
+            .clone()
+            .filter_map(|transaction| match &transaction.op {
+                CollaborationOp::AddStroke { stroke, .. } => Some(stroke.id),
+                _ => None,
+            })
+            .collect();
+        let withdrawn: HashSet<ItemId> = added_ids.difference(&kept).copied().collect();
+        if !withdrawn.is_empty() {
+            for layer in &mut doc.layers {
+                layer.items.retain(|item| !withdrawn.contains(&item.id()));
             }
         }
 
@@ -697,31 +737,45 @@ fn validate_xform(xform: Xform2D) -> Result<(), CollaborationError> {
     }
 }
 
+fn wire_options() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_limit(MAX_WIRE_BYTES as u64)
+}
+
 fn encode<T: Serialize>(magic: &[u8; 4], value: &T) -> Result<Vec<u8>, CollaborationError> {
-    let body = serde_json::to_vec(value)
-        .map_err(|error| CollaborationError::Malformed(error.to_string()))?;
-    if body.len() + 5 > MAX_WIRE_BYTES {
+    use bincode::Options;
+    let size = wire_options()
+        .serialized_size(value)
+        .map_err(|_| CollaborationError::PayloadTooLarge)? as usize;
+    if size + 5 > MAX_WIRE_BYTES {
         return Err(CollaborationError::PayloadTooLarge);
     }
-    let mut bytes = Vec::with_capacity(body.len() + 5);
+    let mut bytes = Vec::with_capacity(size + 5);
     bytes.extend_from_slice(magic);
     bytes.push(WIRE_VERSION);
-    bytes.extend_from_slice(&body);
+    wire_options()
+        .serialize_into(&mut bytes, value)
+        .map_err(|error| CollaborationError::Malformed(error.to_string()))?;
     Ok(bytes)
 }
 
 fn decode<T: DeserializeOwned>(magic: &[u8; 4], bytes: &[u8]) -> Result<T, CollaborationError> {
+    use bincode::Options;
     if bytes.len() > MAX_WIRE_BYTES {
         return Err(CollaborationError::PayloadTooLarge);
     }
     if bytes.len() < 5 || &bytes[..4] != magic {
         return Err(CollaborationError::InvalidHeader);
     }
-    if bytes[4] != WIRE_VERSION {
-        return Err(CollaborationError::UnsupportedVersion(bytes[4]));
+    match bytes[4] {
+        WIRE_VERSION => wire_options()
+            .reject_trailing_bytes()
+            .deserialize(&bytes[5..])
+            .map_err(|error| CollaborationError::Malformed(error.to_string())),
+        JSON_WIRE_VERSION => serde_json::from_slice(&bytes[5..])
+            .map_err(|error| CollaborationError::Malformed(error.to_string())),
+        version => Err(CollaborationError::UnsupportedVersion(version)),
     }
-    serde_json::from_slice(&bytes[5..])
-        .map_err(|error| CollaborationError::Malformed(error.to_string()))
 }
 
 /// Imports legacy Stonepen JSON into an opaque collaboration snapshot.
@@ -736,6 +790,27 @@ pub fn new_opaque_document(
     height: f32,
 ) -> Result<(Vec<u8>, String), CollaborationError> {
     let doc = CollaborationDoc::new(ActorId::from_bytes([0; 16]), InkDoc::new(width, height))?;
+    let projection = serialize_doc(doc.document())
+        .map_err(|error| CollaborationError::LegacyDocument(error.to_string()))?;
+    Ok((doc.snapshot()?, projection))
+}
+
+pub fn new_seeded_opaque_document(
+    width: f32,
+    height: f32,
+    seed: [u8; 16],
+) -> Result<(Vec<u8>, String), CollaborationError> {
+    let mut doc = InkDoc::new(width, height);
+    doc.id = crate::ids::DocId(uuid::Uuid::from_bytes(seed));
+    let mut layer_seed = seed;
+    for byte in &mut layer_seed {
+        *byte ^= 0xa5;
+    }
+    let layer_id = LayerId(uuid::Uuid::from_bytes(layer_seed));
+    doc.layers[0].id = layer_id;
+    doc.active_layer_id = layer_id;
+    doc.rebuild_runtime();
+    let doc = CollaborationDoc::new(ActorId::from_bytes([0; 16]), doc)?;
     let projection = serialize_doc(doc.document())
         .map_err(|error| CollaborationError::LegacyDocument(error.to_string()))?;
     Ok((doc.snapshot()?, projection))
@@ -761,6 +836,56 @@ pub fn project_opaque_snapshot(snapshot: &[u8]) -> Result<String, CollaborationE
     let doc = CollaborationDoc::from_snapshot(ActorId::from_bytes([0; 16]), snapshot)?;
     serialize_doc(doc.document())
         .map_err(|error| CollaborationError::LegacyDocument(error.to_string()))
+}
+
+/// Composes several opaque documents into one new opaque document.
+///
+/// Each part's top-level strokes are re-parented into the host frame named by
+/// that part, so a host can position every part independently (see
+/// [`InkDoc::frames`]). Strokes attached to images keep their image parent.
+/// Images and assets are carried over unchanged.
+pub fn compose_framed_document(
+    width: f32,
+    height: f32,
+    parts: &[(Uuid, &[u8])],
+) -> Result<(Vec<u8>, String), CollaborationError> {
+    let mut composed = InkDoc::new(width, height);
+    let layer_id = composed.active_layer_id;
+    for (frame, snapshot) in parts {
+        let source = CollaborationDoc::from_snapshot(ActorId::from_bytes([0; 16]), snapshot)?;
+        let source = source.document();
+        for asset in &source.assets {
+            composed.add_asset(asset.clone());
+        }
+        let mut items = Vec::new();
+        for layer in &source.layers {
+            for item in &layer.items {
+                let mut item = item.clone();
+                if let InkItem::Stroke(stroke) = &mut item {
+                    if stroke.parent_id.is_none() {
+                        stroke.parent_id = Some(ItemId(*frame));
+                    }
+                }
+                items.push(item);
+            }
+        }
+        let start = composed
+            .active_layer()
+            .map(|layer| layer.items.len())
+            .unwrap_or(0);
+        composed.add_items(
+            layer_id,
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(offset, item)| (start + offset, item))
+                .collect(),
+        );
+    }
+    let doc = CollaborationDoc::new(ActorId::from_bytes([0; 16]), composed)?;
+    let projection = serialize_doc(doc.document())
+        .map_err(|error| CollaborationError::LegacyDocument(error.to_string()))?;
+    Ok((doc.snapshot()?, projection))
 }
 
 #[cfg(test)]
@@ -804,6 +929,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compose_framed_document_reparents_top_level_strokes() {
+        let mut first = CollaborationDoc::new(actor(1), InkDoc::new(100.0, 100.0)).unwrap();
+        let layer = first.document().active_layer_id;
+        first.add_stroke(layer, None, stroke(10.0)).unwrap();
+        let mut second = CollaborationDoc::new(actor(2), InkDoc::new(100.0, 100.0)).unwrap();
+        let layer = second.document().active_layer_id;
+        second.add_stroke(layer, None, stroke(20.0)).unwrap();
+        second.add_stroke(layer, None, stroke(30.0)).unwrap();
+        let frame_a = Uuid::new_v4();
+        let frame_b = Uuid::new_v4();
+
+        let (snapshot, _) = compose_framed_document(
+            760.0,
+            400.0,
+            &[
+                (frame_a, &first.snapshot().unwrap()),
+                (frame_b, &second.snapshot().unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let composed = CollaborationDoc::from_snapshot(actor(3), &snapshot).unwrap();
+        let parents = composed.document().layers[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                InkItem::Stroke(s) => s.parent_id.map(|id| id.0),
+                InkItem::Image(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parents, vec![Some(frame_a), Some(frame_b), Some(frame_b)]);
+        let bounds = composed.document().frame_bounds();
+        assert_eq!(bounds.len(), 2);
+    }
+
     fn replicas() -> (CollaborationDoc, CollaborationDoc) {
         let first = CollaborationDoc::new(actor(1), InkDoc::new(800.0, 600.0)).unwrap();
         let second = CollaborationDoc::from_snapshot(actor(2), &first.snapshot().unwrap()).unwrap();
@@ -836,6 +997,71 @@ mod tests {
         b.apply_update(&au).unwrap();
         assert_eq!(ids(&a), ids(&b));
         assert_eq!(ids(&a).len(), 2);
+    }
+
+    #[test]
+    fn seeded_documents_from_two_devices_merge() {
+        let seed = [7; 16];
+        let (first, _) = new_seeded_opaque_document(800.0, 800.0, seed).unwrap();
+        let (second, _) = new_seeded_opaque_document(800.0, 800.0, seed).unwrap();
+        assert_eq!(first, second);
+        let mut a = CollaborationDoc::from_snapshot(actor(1), &first).unwrap();
+        let mut b = CollaborationDoc::from_snapshot(actor(2), &second).unwrap();
+        let layer = a.document().active_layer_id;
+        a.add_stroke(layer, None, stroke(1.0)).unwrap();
+        b.add_stroke(layer, None, stroke(2.0)).unwrap();
+        let from_b = b.take_local_update().unwrap();
+        let (merged, _) = apply_opaque_update(&a.snapshot().unwrap(), &from_b).unwrap();
+        let merged = CollaborationDoc::from_snapshot(actor(3), &merged).unwrap();
+        assert_eq!(ids(&merged).len(), 2);
+    }
+
+    #[test]
+    fn a_stroke_drawn_over_another_device_stays_on_top() {
+        let (mut low, mut high) = replicas();
+        let layer = low.document().active_layer_id;
+        let under = stroke(1.0);
+        let under_id = under.id;
+        high.add_stroke(layer, None, under).unwrap();
+        low.apply_update(&high.take_local_update().unwrap())
+            .unwrap();
+        let over = stroke(2.0);
+        let over_id = over.id;
+        low.add_stroke(layer, Some(under_id), over).unwrap();
+        high.apply_update(&low.take_local_update().unwrap())
+            .unwrap();
+        assert_eq!(ids(&low), vec![under_id, over_id]);
+        assert_eq!(ids(&high), vec![under_id, over_id]);
+        let reloaded =
+            CollaborationDoc::from_snapshot(actor(3), &high.snapshot().unwrap()).unwrap();
+        assert_eq!(ids(&reloaded), vec![under_id, over_id]);
+    }
+
+    #[test]
+    fn undoing_a_stroke_keeps_strokes_drawn_after_it_in_place() {
+        let (mut a, mut b) = replicas();
+        let layer = a.document().active_layer_id;
+        let first = stroke(1.0);
+        let first_id = first.id;
+        b.add_stroke(layer, None, first).unwrap();
+        a.apply_update(&b.take_local_update().unwrap()).unwrap();
+        let middle = stroke(2.0);
+        let middle_id = middle.id;
+        a.add_stroke(layer, Some(first_id), middle).unwrap();
+        b.apply_update(&a.take_local_update().unwrap()).unwrap();
+        let last = stroke(3.0);
+        let last_id = last.id;
+        b.add_stroke(layer, Some(middle_id), last).unwrap();
+        let fourth = stroke(4.0);
+        let fourth_id = fourth.id;
+        b.add_stroke(layer, Some(last_id), fourth).unwrap();
+        a.apply_update(&b.take_local_update().unwrap()).unwrap();
+        a.undo().unwrap();
+        b.apply_update(&a.take_local_update().unwrap()).unwrap();
+        assert_eq!(ids(&a), vec![first_id, last_id, fourth_id]);
+        assert_eq!(ids(&b), ids(&a));
+        a.redo().unwrap();
+        assert_eq!(ids(&a), vec![first_id, middle_id, last_id, fourth_id]);
     }
 
     #[test]
@@ -950,13 +1176,34 @@ mod tests {
         let before = ids(&a);
         assert!(a.apply_update(b"not an update").is_err());
         assert_eq!(ids(&a), before);
-        let mut wrong_version = b"SPCU\x02{}".to_vec();
+        let mut wrong_version = b"SPCU\x03{}".to_vec();
         assert!(matches!(
             a.apply_update(&wrong_version),
-            Err(CollaborationError::UnsupportedVersion(2))
+            Err(CollaborationError::UnsupportedVersion(3))
         ));
         wrong_version[4] = WIRE_VERSION;
         assert!(a.apply_update(&wrong_version).is_err());
+    }
+
+    #[test]
+    fn snapshots_written_as_json_still_load() {
+        let (mut a, _) = replicas();
+        let layer = a.document().active_layer_id;
+        a.add_stroke(layer, None, stroke(42.0)).unwrap();
+        let mut legacy = SNAPSHOT_MAGIC.to_vec();
+        legacy.push(JSON_WIRE_VERSION);
+        legacy.extend(
+            serde_json::to_vec(&SnapshotEnvelope {
+                base_json: a.base_json.clone(),
+                transactions: a.transactions.values().cloned().collect(),
+            })
+            .unwrap(),
+        );
+        let restored = CollaborationDoc::from_snapshot(actor(9), &legacy).unwrap();
+        assert_eq!(ids(&restored), ids(&a));
+        let binary = a.snapshot().unwrap();
+        assert_eq!(binary[4], WIRE_VERSION);
+        assert!(binary.len() * 2 < legacy.len());
     }
 
     #[test]
@@ -968,5 +1215,69 @@ mod tests {
             CollaborationDoc::from_snapshot(actor(2), &collab.snapshot().unwrap()).unwrap();
         assert_eq!(restored.document().id, doc.id);
         assert_eq!(restored.document().width, 320.0);
+    }
+}
+
+#[cfg(test)]
+mod scale_bench {
+    use super::*;
+    use crate::point::{InkPoint, PointerKind};
+    use crate::stroke::StrokeBuilder;
+
+    fn stroke(seed: usize) -> InkStroke {
+        let mut builder = StrokeBuilder::new(Brush::default_pen());
+        for step in 0..40 {
+            builder.push(InkPoint {
+                x: (seed % 40) as f32 * 18.0 + step as f32 * 0.7,
+                y: (seed / 40) as f32 * 30.0 + (step as f32 * 0.3).sin() * 8.0,
+                t_ms: step as f64 * 8.0,
+                press: 0.6,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                pointer_type: PointerKind::Pen,
+            });
+        }
+        builder.finish(0, None).unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn cost_of_one_more_stroke_on_a_full_page() {
+        let mut writer =
+            CollaborationDoc::new(ActorId([1; 16]), InkDoc::new(760.0, 760.0)).unwrap();
+        let layer = writer.document().active_layer_id;
+        let mut last = None;
+        for index in 0..1000 {
+            let s = stroke(index);
+            let id = s.id;
+            writer.add_stroke(layer, last, s).unwrap();
+            last = Some(id);
+        }
+        writer.take_local_update().unwrap();
+        let snapshot = writer.snapshot().unwrap();
+        println!("snapshot bytes {}", snapshot.len());
+        let mut reader = CollaborationDoc::from_snapshot(ActorId([0; 16]), &snapshot).unwrap();
+        writer.add_stroke(layer, last, stroke(1000)).unwrap();
+        let update = writer.take_local_update().unwrap();
+        let time = |label: &str, f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                f();
+            }
+            println!("{label}: {:.2} ms", start.elapsed().as_secs_f64() * 100.0);
+        };
+        time("clone", &mut || drop(reader.clone()));
+        time("rebuild", &mut || reader.rebuild());
+        time("apply_update", &mut || {
+            let mut copy = reader.clone();
+            copy.apply_update(&update).unwrap();
+        });
+        time("snapshot", &mut || drop(reader.snapshot().unwrap()));
+        time("from_snapshot", &mut || {
+            drop(CollaborationDoc::from_snapshot(ActorId([0; 16]), &snapshot).unwrap())
+        });
+        time("state_vector", &mut || drop(reader.state_vector().unwrap()));
+        reader.apply_update(&update).unwrap();
     }
 }

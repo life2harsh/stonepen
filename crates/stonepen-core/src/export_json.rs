@@ -163,9 +163,11 @@ pub fn deserialize_doc(json: &str) -> Result<InkDoc, InkError> {
                             "self-parenting detected",
                         )));
                     }
-                    if !image_ids.contains(&pid) {
+                    // A parent that is not an item names a host frame
+                    // (see `InkDoc::frames`); item parents must be images.
+                    if seen_ids.contains(&pid) && !image_ids.contains(&pid) {
                         return Err(InkError::Serialize(serde::de::Error::custom(
-                            "parent not found or parent is not an image",
+                            "parent is not an image",
                         )));
                     }
                 }
@@ -185,6 +187,7 @@ pub fn deserialize_doc(json: &str) -> Result<InkDoc, InkError> {
         created_at_ms: raw.created_at_ms,
         updated_at_ms: raw.updated_at_ms,
         runtime: crate::runtime::InkRuntime::default(),
+        frames: std::collections::HashMap::new(),
     };
     doc.rebuild_runtime();
     Ok(doc)

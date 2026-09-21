@@ -292,7 +292,9 @@ impl InkSession {
                         }
                         InkItem::Stroke(s) => {
                             if let Some(pid) = s.parent_id {
-                                if !to_copy_ids.contains(&pid) {
+                                // Host frames are not copyable items; strokes
+                                // keep their frame so pasting stays in place.
+                                if !to_copy_ids.contains(&pid) && !self.doc.is_frame(pid) {
                                     s.parent_id = None;
                                     s.xform = self.doc.effective_xform(s.id);
                                     s.recompute_world_bbox();

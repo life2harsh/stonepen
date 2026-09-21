@@ -33,6 +33,14 @@ pub struct InkDoc {
 
     #[serde(skip)]
     pub runtime: InkRuntime,
+
+    /// Host-defined coordinate frames. A stroke whose `parent_id` names a
+    /// frame (rather than an item) is positioned relative to that frame.
+    /// Frames are view state owned by the embedding host: they are never
+    /// serialized and never synced, so a host can move groups of strokes
+    /// (for example, to follow reflowing text) without producing edits.
+    #[serde(skip)]
+    pub frames: std::collections::HashMap<ItemId, Xform2D>,
 }
 
 impl Clone for InkDoc {
@@ -49,6 +57,7 @@ impl Clone for InkDoc {
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
             runtime: InkRuntime::default(),
+            frames: self.frames.clone(),
         };
         doc.rebuild_runtime();
         doc
@@ -71,12 +80,58 @@ impl InkDoc {
             created_at_ms: 0,
             updated_at_ms: 0,
             runtime: InkRuntime::default(),
+            frames: std::collections::HashMap::new(),
         };
         doc.rebuild_runtime();
         doc
     }
 
+    /// Replaces all host frames and refreshes world geometry.
+    pub fn set_frames(&mut self, frames: std::collections::HashMap<ItemId, Xform2D>) {
+        self.frames = frames;
+        self.rebuild_runtime();
+    }
+
+    /// The transform of a stroke parent: an item (image) or a host frame.
+    pub fn parent_xform(&self, parent_id: ItemId) -> Option<Xform2D> {
+        self.get_item(parent_id)
+            .map(InkItem::xform)
+            .or_else(|| self.frames.get(&parent_id).copied())
+    }
+
+    /// Whether `id` names a host frame rather than an item.
+    pub fn is_frame(&self, id: ItemId) -> bool {
+        self.frames.contains_key(&id) && !self.runtime.item_pos.contains_key(&id)
+    }
+
+    /// Bounds of every frame-parented stroke group, in frame-local
+    /// coordinates. Groups whose frame is not currently installed are
+    /// included too, so a host can lay out groups it has not placed yet.
+    pub fn frame_bounds(&self) -> Vec<(ItemId, BBox)> {
+        let mut bounds: std::collections::BTreeMap<uuid::Uuid, BBox> =
+            std::collections::BTreeMap::new();
+        for layer in &self.layers {
+            for item in &layer.items {
+                let InkItem::Stroke(s) = item else { continue };
+                let Some(pid) = s.parent_id else { continue };
+                if self.runtime.item_pos.contains_key(&pid) {
+                    continue;
+                }
+                let local = s.xform.apply_bbox(s.local_bbox);
+                bounds
+                    .entry(pid.0)
+                    .and_modify(|b| *b = b.union(local))
+                    .or_insert(local);
+            }
+        }
+        bounds
+            .into_iter()
+            .map(|(id, bbox)| (ItemId(id), bbox))
+            .collect()
+    }
+
     pub fn rebuild_runtime(&mut self) {
+        self.runtime.generation = crate::runtime::next_generation();
         self.runtime.layer_pos.clear();
         self.runtime.item_pos.clear();
 
@@ -96,7 +151,9 @@ impl InkDoc {
                 match item {
                     InkItem::Stroke(s) => {
                         let eff_xf = if let Some(pid) = s.parent_id {
-                            if let Some(&pxf) = image_xforms.get(&pid) {
+                            if let Some(&pxf) =
+                                image_xforms.get(&pid).or_else(|| self.frames.get(&pid))
+                            {
                                 pxf.concat(s.xform)
                             } else {
                                 s.xform
@@ -167,8 +224,8 @@ impl InkDoc {
             match item {
                 InkItem::Stroke(s) => {
                     if let Some(parent_id) = s.parent_id {
-                        if let Some(parent_item) = self.get_item(parent_id) {
-                            parent_item.xform().concat(s.xform)
+                        if let Some(parent_xform) = self.parent_xform(parent_id) {
+                            parent_xform.concat(s.xform)
                         } else {
                             s.xform
                         }
@@ -266,11 +323,7 @@ impl InkDoc {
         };
 
         if let Some(pid) = parent_id {
-            let parent_xform = if let Some(parent_item) = self.get_item(pid) {
-                parent_item.xform()
-            } else {
-                Xform2D::identity()
-            };
+            let parent_xform = self.parent_xform(pid).unwrap_or_else(Xform2D::identity);
             if let Some(inv) = parent_xform.inverse() {
                 if let Some(InkItem::Stroke(s)) = self.get_item_mut(id) {
                     s.xform = inv
@@ -559,5 +612,116 @@ impl InkDoc {
 
         self.rebuild_runtime();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::brush::Brush;
+    use crate::point::{InkPoint, PointerKind};
+
+    fn stroke_at(x: f32, y: f32, parent: Option<ItemId>) -> InkStroke {
+        let brush = Brush::default_pen();
+        let pts = vec![
+            InkPoint {
+                x,
+                y,
+                t_ms: 0.0,
+                press: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                pointer_type: PointerKind::Pen,
+            },
+            InkPoint {
+                x: x + 10.0,
+                y: y + 10.0,
+                t_ms: 1.0,
+                press: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                pointer_type: PointerKind::Pen,
+            },
+        ];
+        let bbox = crate::geom::compute_conservative_stroke_bbox(&pts, &brush).unwrap();
+        InkStroke {
+            id: StrokeId::new(),
+            parent_id: parent,
+            brush,
+            raw_pts: pts.clone(),
+            pts,
+            local_bbox: bbox,
+            world_bbox: bbox,
+            xform: Xform2D::identity(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            geom_rev: 0,
+        }
+    }
+
+    #[test]
+    fn frame_moves_world_geometry_without_touching_strokes() {
+        let mut doc = InkDoc::new(800.0, 600.0);
+        let frame = ItemId::new();
+        let stroke = stroke_at(0.0, 0.0, Some(frame));
+        let id = stroke.id;
+        let layer = doc.active_layer_id;
+        doc.add_stroke(layer, stroke);
+        let before = doc.get_item(id).unwrap().world_bbox();
+
+        let mut frames = std::collections::HashMap::new();
+        frames.insert(frame, Xform2D::translate(100.0, 250.0));
+        doc.set_frames(frames);
+
+        let after = doc.get_item(id).unwrap().world_bbox();
+        assert!((after.min_x - before.min_x - 100.0).abs() < 1e-3);
+        assert!((after.min_y - before.min_y - 250.0).abs() < 1e-3);
+        assert_eq!(doc.get_item(id).unwrap().xform(), Xform2D::identity());
+        assert!(doc.is_frame(frame));
+        assert!(!doc
+            .query_bbox(BBox::new(100.0, 250.0, 105.0, 255.0))
+            .is_empty());
+    }
+
+    #[test]
+    fn world_transform_of_framed_stroke_stays_frame_local() {
+        let mut doc = InkDoc::new(800.0, 600.0);
+        let frame = ItemId::new();
+        let mut frames = std::collections::HashMap::new();
+        frames.insert(frame, Xform2D::translate(40.0, 60.0));
+        doc.set_frames(frames);
+        let stroke = stroke_at(0.0, 0.0, Some(frame));
+        let id = stroke.id;
+        let layer = doc.active_layer_id;
+        doc.add_stroke(layer, stroke);
+
+        doc.apply_world_xform_to_item(id, Xform2D::translate(5.0, 7.0), Xform2D::identity());
+
+        let xf = doc.get_item(id).unwrap().xform();
+        let origin = xf.apply(Point2::new(0.0, 0.0));
+        assert!((origin.x - 5.0).abs() < 1e-3);
+        assert!((origin.y - 7.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn frame_bounds_are_local_and_grouped() {
+        let mut doc = InkDoc::new(800.0, 600.0);
+        let a = ItemId::new();
+        let b = ItemId::new();
+        let layer = doc.active_layer_id;
+        doc.add_stroke(layer, stroke_at(0.0, 0.0, Some(a)));
+        doc.add_stroke(layer, stroke_at(50.0, 80.0, Some(a)));
+        doc.add_stroke(layer, stroke_at(5.0, 5.0, Some(b)));
+        doc.add_stroke(layer, stroke_at(5.0, 5.0, None));
+        let mut frames = std::collections::HashMap::new();
+        frames.insert(a, Xform2D::translate(1000.0, 1000.0));
+        doc.set_frames(frames);
+
+        let bounds = doc.frame_bounds();
+        assert_eq!(bounds.len(), 2);
+        let a_bounds = bounds.iter().find(|(id, _)| *id == a).unwrap().1;
+        assert!(a_bounds.min_x < 1.0 && a_bounds.max_y > 89.0 && a_bounds.max_y < 200.0);
     }
 }
