@@ -59,21 +59,21 @@ impl WebUi {
             }
         }
         if let Some(canvas) = self.document.get_element_by_id(&self.canvas_id) {
-            let _ = canvas.set_class_name("");
-            match active_tool_name {
-                "pan" => {
-                    let _ = canvas.class_list().add_1("tool-pan");
-                }
-                "eraser" => {
-                    let _ = canvas.class_list().add_1("tool-eraser");
-                }
-                "lasso" => {
-                    let _ = canvas.class_list().add_1("tool-lasso");
-                }
-                "select" => {
-                    let _ = canvas.class_list().add_1("tool-select");
-                }
-                _ => {}
+            // Only touch Stonepen's own classes; embedding hosts style the
+            // canvas with theirs.
+            let classes = canvas.class_list();
+            for class in ["tool-pan", "tool-eraser", "tool-lasso", "tool-select"] {
+                let _ = classes.remove_1(class);
+            }
+            let tool_class = match active_tool_name {
+                "pan" => Some("tool-pan"),
+                "eraser" => Some("tool-eraser"),
+                "lasso" => Some("tool-lasso"),
+                "select" => Some("tool-select"),
+                _ => None,
+            };
+            if let Some(class) = tool_class {
+                let _ = classes.add_1(class);
             }
         }
     }

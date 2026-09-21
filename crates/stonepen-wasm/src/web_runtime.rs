@@ -957,6 +957,9 @@ impl WebRuntime {
         let on_wheel = {
             let app = Rc::clone(&app);
             Closure::<dyn FnMut(WheelEvent)>::new(move |e: WheelEvent| {
+                if app.borrow().surface_mode {
+                    return;
+                }
                 e.prevent_default();
                 app.borrow_mut().on_wheel(&e);
             })

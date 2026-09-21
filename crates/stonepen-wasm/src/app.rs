@@ -19,7 +19,7 @@ use web_sys::{HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent};
 use crate::canvas::{get_2d_context, get_canvas, sync_canvas_size};
 use crate::file_io::{trigger_download, trigger_png_download};
 use crate::keyboard::parse_event_to_chord;
-use crate::pointer::{get_inputs, PointerInput};
+use crate::pointer::{get_inputs, get_predicted_inputs, PointerInput};
 use crate::render_2d::Renderer;
 use crate::web_ui::WebUi;
 use stonepen_core::shortcuts::{
@@ -100,6 +100,8 @@ pub enum InputState {
     },
 }
 
+const SPLIT_STROKE_POINTS: usize = 2_000;
+
 #[derive(Debug, Clone)]
 pub struct NudgeState {
     pub active_cmd: Command,
@@ -137,13 +139,60 @@ pub struct StonepenApp {
     pub paste_generation: u32,
     pub style_preview: Option<StylePreviewState>,
     pub read_only: bool,
+    /// Embedded page-surface mode: the host owns the camera, scrolling and
+    /// input routing, and the canvas is a transparent overlay.
+    pub surface_mode: bool,
+    pub finger_drawing: bool,
+    /// Host-defined frames, reinstalled whenever the projection is rebuilt.
+    pub host_frames: std::collections::HashMap<ItemId, Xform2D>,
+    /// Frame that new top-level strokes are drawn into.
+    pub active_frame: Option<ItemId>,
 }
 
 impl StonepenApp {
     fn sync_collaboration_projection(&mut self) {
         self.session.doc = self.collaboration.document().clone();
+        self.install_frames();
         self.session.rev = self.session.rev.wrapping_add(1);
         self.session.dirty = true;
+    }
+
+    fn install_frames(&mut self) {
+        if !self.host_frames.is_empty() || !self.session.doc.frames.is_empty() {
+            self.session.doc.set_frames(self.host_frames.clone());
+        }
+    }
+
+    pub fn set_surface_mode(&mut self, enabled: bool) {
+        self.surface_mode = enabled;
+        self.renderer.paper.set(!enabled);
+        self.redraw();
+    }
+
+    pub fn set_frames(&mut self, frames: std::collections::HashMap<ItemId, Xform2D>) {
+        if frames == self.host_frames {
+            return;
+        }
+        self.host_frames = frames;
+        self.install_frames();
+        self.session.rev = self.session.rev.wrapping_add(1);
+        self.redraw();
+    }
+
+    pub fn set_view(&mut self, pan_x: f32, pan_y: f32, zoom: f32) {
+        if self.vp.pan_x == pan_x && self.vp.pan_y == pan_y && self.vp.zoom == zoom {
+            return;
+        }
+        self.vp.pan_x = pan_x;
+        self.vp.pan_y = pan_y;
+        self.vp.zoom = zoom;
+        self.redraw();
+    }
+
+    fn parent_xform_or_identity(&self, parent_id: Option<ItemId>) -> Xform2D {
+        parent_id
+            .and_then(|id| self.session.doc.parent_xform(id))
+            .unwrap_or_else(Xform2D::identity)
     }
 
     fn commit_erased_items(&mut self, erased: &[(LayerId, usize, InkItem)]) {
@@ -238,6 +287,10 @@ impl StonepenApp {
             paste_generation: 0,
             style_preview: None,
             read_only: false,
+            surface_mode: false,
+            finger_drawing: false,
+            host_frames: std::collections::HashMap::new(),
+            active_frame: None,
         })
     }
 
@@ -355,18 +408,18 @@ impl StonepenApp {
         let mut gesture_started = false;
         match self.effective_tool() {
             Tool::Pen | Tool::Pencil | Tool::Highlighter => {
-                let draws = Self::should_start_gesture(self.effective_tool(), pi.kind, pi.buttons);
+                let draws = Self::should_start_gesture(self.effective_tool(), pi.kind, pi.buttons)
+                    || (self.finger_drawing
+                        && matches!(pi.kind, stonepen_core::point::PointerKind::Touch));
                 if draws {
-                    let parent_id = self.session.doc.annotation_target_image();
-                    let parent_xform_inv = if let Some(pid) = parent_id {
-                        if let Some(InkItem::Image(img)) = self.session.doc.get_item(pid) {
-                            img.xform.inverse()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let parent_id = self
+                        .session
+                        .doc
+                        .annotation_target_image()
+                        .or(self.active_frame);
+                    let parent_xform_inv = parent_id
+                        .and_then(|pid| self.session.doc.parent_xform(pid))
+                        .and_then(|xf| xf.inverse());
 
                     let brush = self.session.active_brush.clone();
                     let mut builder = StrokeBuilder::new(brush);
@@ -379,9 +432,7 @@ impl StonepenApp {
                     builder.push(pt);
                     self.preview_pts = builder.preview_pts().to_vec();
                     let stroke_id = StrokeId::new();
-                    let parent_xform = parent_id
-                        .and_then(|id| self.session.doc.get_item(id).map(InkItem::xform))
-                        .unwrap_or_else(Xform2D::identity);
+                    let parent_xform = self.parent_xform_or_identity(parent_id);
                     let _ = self.local_preview.begin(
                         stroke_id,
                         parent_id,
@@ -646,7 +697,7 @@ impl StonepenApp {
                 }
                 self.preview_pts = builder.preview_pts().to_vec();
                 let parent_xform = parent_id
-                    .and_then(|id| self.session.doc.get_item(id).map(InkItem::xform))
+                    .and_then(|id| self.session.doc.parent_xform(id))
                     .unwrap_or_else(Xform2D::identity);
                 let mut world_points = self.preview_pts.clone();
                 for point in &mut world_points {
@@ -655,6 +706,26 @@ impl StonepenApp {
                     point.y = world.y;
                 }
                 let _ = self.local_preview.points(*stroke_id, world_points);
+                if let Some(last) = self.preview_pts.last().copied() {
+                    for pi in get_predicted_inputs(e, &self.canvas).into_iter().take(3) {
+                        let mut pt = pi.to_ink_point(&self.vp);
+                        if let Some(inv) = parent_xform_inv {
+                            let lp = inv.apply(Point2::new(pt.x, pt.y));
+                            pt.x = lp.x;
+                            pt.y = lp.y;
+                        }
+                        if (pt.x - last.x).hypot(pt.y - last.y) > 48.0 {
+                            break;
+                        }
+                        pt.press = last.press;
+                        self.preview_pts.push(pt);
+                    }
+                }
+                if builder.raw_pts.len() >= SPLIT_STROKE_POINTS
+                    || builder.pts.len() >= SPLIT_STROKE_POINTS * 3
+                {
+                    self.split_long_stroke();
+                }
             }
             InputState::Lassoing {
                 ptr_id: id,
@@ -834,6 +905,80 @@ impl StonepenApp {
         self.redraw();
     }
 
+    fn finish_drawing(
+        &mut self,
+        builder: StrokeBuilder,
+        stroke_id: StrokeId,
+        parent_id: Option<ItemId>,
+    ) {
+        let parent_xform = self.parent_xform_or_identity(parent_id);
+        let mut world_points = builder.preview_pts().to_vec();
+        for point in &mut world_points {
+            let world = parent_xform.apply(Point2::new(point.x, point.y));
+            point.x = world.x;
+            point.y = world.y;
+        }
+        let now_ms = js_sys::Date::now() as i64;
+        if let Some(mut stroke) = builder.finish(now_ms, parent_id) {
+            stroke.id = stroke_id;
+            let layer_id = self.session.doc.active_layer_id;
+            let after = self
+                .session
+                .doc
+                .active_layer()
+                .and_then(|layer| layer.items.last())
+                .map(InkItem::id);
+            match self.collaboration.add_stroke(layer_id, after, stroke) {
+                Ok(_) => self.sync_collaboration_projection(),
+                Err(error) => {
+                    web_sys::console::error_1(&JsValue::from_str(&error.to_string()));
+                }
+            }
+            let _ = self.local_preview.end(stroke_id, world_points);
+        } else {
+            let _ = self.local_preview.cancel();
+        }
+        self.preview_pts.clear();
+    }
+
+    fn split_long_stroke(&mut self) {
+        let old_state = std::mem::replace(&mut self.input, InputState::Idle);
+        let InputState::Drawing {
+            ptr_id,
+            stroke_id,
+            builder,
+            parent_id,
+            parent_xform_inv,
+        } = old_state
+        else {
+            self.input = old_state;
+            return;
+        };
+        let last = builder.raw_pts.last().cloned();
+        self.finish_drawing(builder, stroke_id, parent_id);
+        let mut next = StrokeBuilder::new(self.session.active_brush.clone());
+        if let Some(last) = last {
+            next.push(last);
+        }
+        self.preview_pts = next.preview_pts().to_vec();
+        let next_id = StrokeId::new();
+        let parent_xform = self.parent_xform_or_identity(parent_id);
+        let _ = self.local_preview.begin(
+            next_id,
+            parent_id,
+            parent_xform,
+            self.session.active_brush.clone(),
+            self.preview_pts.clone(),
+        );
+        self.input = InputState::Drawing {
+            ptr_id,
+            stroke_id: next_id,
+            builder: next,
+            parent_id,
+            parent_xform_inv,
+        };
+    }
+
     pub fn on_pointer_up(&mut self, e: &PointerEvent) {
         e.prevent_default();
         let ptr_id = e.pointer_id();
@@ -879,36 +1024,7 @@ impl StonepenApp {
                 if should_add {
                     builder.push(pt);
                 }
-                let parent_xform = parent_id
-                    .and_then(|id| self.session.doc.get_item(id).map(InkItem::xform))
-                    .unwrap_or_else(Xform2D::identity);
-                let mut world_points = builder.preview_pts().to_vec();
-                for point in &mut world_points {
-                    let world = parent_xform.apply(Point2::new(point.x, point.y));
-                    point.x = world.x;
-                    point.y = world.y;
-                }
-                let now_ms = js_sys::Date::now() as i64;
-                if let Some(mut stroke) = builder.finish(now_ms, parent_id) {
-                    stroke.id = stroke_id;
-                    let layer_id = self.session.doc.active_layer_id;
-                    let after = self
-                        .session
-                        .doc
-                        .active_layer()
-                        .and_then(|layer| layer.items.last())
-                        .map(InkItem::id);
-                    match self.collaboration.add_stroke(layer_id, after, stroke) {
-                        Ok(_) => self.sync_collaboration_projection(),
-                        Err(error) => {
-                            web_sys::console::error_1(&JsValue::from_str(&error.to_string()));
-                        }
-                    }
-                    let _ = self.local_preview.end(stroke_id, world_points);
-                } else {
-                    let _ = self.local_preview.cancel();
-                }
-                self.preview_pts.clear();
+                self.finish_drawing(builder, stroke_id, parent_id);
             }
             InputState::Lassoing {
                 polygon, intent, ..
@@ -1023,6 +1139,9 @@ impl StonepenApp {
     }
 
     pub fn on_wheel(&mut self, e: &WheelEvent) {
+        if self.surface_mode {
+            return;
+        }
         self.commit_nudge();
         e.prevent_default();
         let cx = e.client_x() as f32;
@@ -1495,7 +1614,15 @@ impl StonepenApp {
     }
 
     pub fn collaboration_is_synced(&self) -> bool {
-        let session = stonepen_core::export_json::serialize_doc(&self.session.doc);
+        // Host frames shift world bounds, which are serialized; compare the
+        // document as the collaboration layer sees it, without frames.
+        let session = if self.session.doc.frames.is_empty() {
+            stonepen_core::export_json::serialize_doc(&self.session.doc)
+        } else {
+            let mut unframed = self.session.doc.clone();
+            unframed.set_frames(std::collections::HashMap::new());
+            stonepen_core::export_json::serialize_doc(&unframed)
+        };
         let collaboration =
             stonepen_core::export_json::serialize_doc(self.collaboration.document());
         matches!((session, collaboration), (Ok(a), Ok(b)) if a == b)
@@ -1521,6 +1648,7 @@ impl StonepenApp {
             .apply_update(update)
             .map_err(|error| crate::make_err(&error.to_string()))?;
         self.session.doc = self.collaboration.document().clone();
+        self.install_frames();
         for layer in &self.session.doc.layers {
             for item in &layer.items {
                 if let InkItem::Stroke(stroke) = item {
@@ -1544,6 +1672,7 @@ impl StonepenApp {
                 .map_err(|error| crate::make_err(&error.to_string()))?;
         self.session.doc = collaboration.document().clone();
         self.collaboration = collaboration;
+        self.install_frames();
         self.remote_previews.clear();
         self.session.rev = self.session.rev.wrapping_add(1);
         self.redraw();
@@ -1830,15 +1959,14 @@ impl StonepenApp {
                     }
                 }
                 if let Some(canvas) = document.get_element_by_id(&self.canvas_id) {
-                    let _ = canvas.set_class_name("");
-                    if active_tool_name == "pan" {
-                        let _ = canvas.class_list().add_1("tool-pan");
-                    } else if active_tool_name == "eraser" {
-                        let _ = canvas.class_list().add_1("tool-eraser");
-                    } else if active_tool_name == "lasso" {
-                        let _ = canvas.class_list().add_1("tool-lasso");
-                    } else if active_tool_name == "select" {
-                        let _ = canvas.class_list().add_1("tool-select");
+                    // Only touch Stonepen's own classes; embedding hosts style
+                    // the canvas with theirs.
+                    let classes = canvas.class_list();
+                    for class in ["tool-pan", "tool-eraser", "tool-lasso", "tool-select"] {
+                        let _ = classes.remove_1(class);
+                    }
+                    if matches!(active_tool_name, "pan" | "eraser" | "lasso" | "select") {
+                        let _ = classes.add_1(&format!("tool-{active_tool_name}"));
                     }
                 }
             }
@@ -1965,13 +2093,11 @@ impl StonepenApp {
             InputState::Drawing {
                 parent_id: Some(pid),
                 ..
-            } => {
-                if let Some(parent_item) = self.session.doc.get_item(*pid) {
-                    parent_item.xform()
-                } else {
-                    Xform2D::identity()
-                }
-            }
+            } => self
+                .session
+                .doc
+                .parent_xform(*pid)
+                .unwrap_or_else(Xform2D::identity),
             _ => Xform2D::identity(),
         };
         let marquee = match &self.input {
@@ -1989,6 +2115,12 @@ impl StonepenApp {
             }
             _ => None,
         };
+        self.renderer.reuse_base.set(!matches!(
+            self.input,
+            InputState::MovingSel { .. }
+                | InputState::ScalingSel { .. }
+                | InputState::RotatingSel { .. }
+        ));
         self.renderer.render(
             &self.session,
             &self.vp,
@@ -2079,7 +2211,7 @@ impl StonepenApp {
         let mut to_delete = Vec::new();
         for id in candidates {
             if let Some(InkItem::Stroke(s)) = self.session.doc.get_item(id) {
-                if stonepen_core::hit::stroke_hit(s, pos, radius) {
+                if self.session.doc.stroke_hit(s, pos, radius) {
                     to_delete.push(id);
                 }
             }

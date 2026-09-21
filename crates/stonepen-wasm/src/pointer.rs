@@ -1,5 +1,6 @@
 use stonepen_core::point::{InkPoint, PointerKind};
 use stonepen_core::viewport::Viewport;
+use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, PointerEvent};
 
 pub struct PointerInput {
@@ -76,4 +77,21 @@ pub fn get_inputs(e: &PointerEvent, canvas: &HtmlCanvasElement) -> Vec<PointerIn
     } else {
         vec![PointerInput::from_event(e, canvas)]
     }
+}
+
+pub fn get_predicted_inputs(e: &PointerEvent, canvas: &HtmlCanvasElement) -> Vec<PointerInput> {
+    let Ok(method) = js_sys::Reflect::get(e, &"getPredictedEvents".into()) else {
+        return Vec::new();
+    };
+    let Some(method) = method.dyn_ref::<js_sys::Function>() else {
+        return Vec::new();
+    };
+    let Ok(events) = method.call0(e) else {
+        return Vec::new();
+    };
+    js_sys::Array::from(&events)
+        .iter()
+        .filter_map(|value| value.dyn_into::<PointerEvent>().ok())
+        .map(|event| PointerInput::from_event(&event, canvas))
+        .collect()
 }

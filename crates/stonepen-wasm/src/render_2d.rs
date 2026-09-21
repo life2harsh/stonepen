@@ -62,17 +62,164 @@ impl Drop for ImageCacheEntry {
 
 pub struct Renderer {
     pub ctx: CanvasRenderingContext2d,
+    /// Whether to paint the paper background. Off for transparent overlays.
+    pub paper: std::cell::Cell<bool>,
     stroke_cache: RefCell<HashMap<StrokeId, StrokeCacheEntry>>,
     image_cache: RefCell<HashMap<AssetId, ImageCacheEntry>>,
+    pub reuse_base: std::cell::Cell<bool>,
+    base: RefCell<Option<Box<Renderer>>>,
+    base_key: std::cell::Cell<Option<BaseKey>>,
+    base_pan: std::cell::Cell<(f32, f32)>,
+    redraw_target: RefCell<Option<web_sys::HtmlCanvasElement>>,
+    images_pending: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct BaseKey {
+    rev: u64,
+    generation: u64,
+    items: usize,
+    view: [f32; 4],
+    size: (u32, u32),
+    paper: bool,
+    background: u8,
 }
 
 impl Renderer {
     pub fn new(ctx: CanvasRenderingContext2d) -> Self {
         Self {
             ctx,
+            paper: std::cell::Cell::new(true),
             stroke_cache: RefCell::new(HashMap::new()),
             image_cache: RefCell::new(HashMap::new()),
+            reuse_base: std::cell::Cell::new(false),
+            base: RefCell::new(None),
+            base_key: std::cell::Cell::new(None),
+            base_pan: std::cell::Cell::new((0.0, 0.0)),
+            redraw_target: RefCell::new(None),
+            images_pending: std::cell::Cell::new(false),
         }
+    }
+
+    fn margins(vp: &Viewport) -> (f32, f32) {
+        ((vp.screen_w * 0.1).min(64.0), vp.screen_h * 0.5)
+    }
+
+    fn base_key(&self, session: &InkSession, vp: &Viewport) -> Option<BaseKey> {
+        let canvas = self.ctx.canvas()?;
+        Some(BaseKey {
+            rev: session.rev,
+            generation: session.doc.runtime.generation,
+            items: session
+                .doc
+                .layers
+                .iter()
+                .map(|layer| layer.items.len())
+                .sum(),
+            view: [vp.zoom, vp.dpr, vp.screen_w, vp.screen_h],
+            size: (canvas.width(), canvas.height()),
+            paper: self.paper.get(),
+            background: session.doc.background as u8,
+        })
+    }
+
+    fn ensure_base(&self, width: u32, height: u32) -> bool {
+        let Some(main) = self.ctx.canvas() else {
+            return false;
+        };
+        let mut base = self.base.borrow_mut();
+        if base.is_none() {
+            *base = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.create_element("canvas").ok())
+                .and_then(|element| element.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+                .and_then(|canvas| {
+                    canvas
+                        .get_context("2d")
+                        .ok()
+                        .flatten()?
+                        .dyn_into::<CanvasRenderingContext2d>()
+                        .ok()
+                })
+                .map(|context| {
+                    let renderer = Renderer::new(context);
+                    *renderer.redraw_target.borrow_mut() = Some(main);
+                    Box::new(renderer)
+                });
+        }
+        let Some(canvas) = base.as_ref().and_then(|base| base.ctx.canvas()) else {
+            return false;
+        };
+        if canvas.width() != width || canvas.height() != height {
+            canvas.set_width(width);
+            canvas.set_height(height);
+        }
+        true
+    }
+
+    fn render_base(&self, session: &InkSession, vp: &Viewport, reuse: bool) -> bool {
+        let dpr = vp.dpr;
+        let (mx, my) = Self::margins(vp);
+        let key = self.base_key(session, vp);
+        let (bx, by) = self.base_pan.get();
+        let covered = (vp.pan_x - bx).abs() <= mx && (vp.pan_y - by).abs() <= my;
+        let fresh = reuse && key.is_some() && self.base_key.get() == key && covered;
+        if !fresh {
+            let width = ((vp.screen_w + 2.0 * mx) * dpr).ceil().max(1.0) as u32;
+            let height = ((vp.screen_h + 2.0 * my) * dpr).ceil().max(1.0) as u32;
+            if !self.ensure_base(width, height) {
+                return false;
+            }
+        }
+        let base = self.base.borrow();
+        let Some(base) = base.as_ref() else {
+            return false;
+        };
+        let Some(canvas) = base.ctx.canvas() else {
+            return false;
+        };
+        if !fresh {
+            {
+                let mut sc = base.stroke_cache.borrow_mut();
+                sc.retain(|sid, _| session.doc.get_stroke(*sid).is_some());
+            }
+            {
+                let mut ic = base.image_cache.borrow_mut();
+                ic.retain(|aid, _| session.doc.get_asset(*aid).is_some());
+            }
+            let wide = Viewport {
+                pan_x: vp.pan_x + mx,
+                pan_y: vp.pan_y + my,
+                screen_w: vp.screen_w + 2.0 * mx,
+                screen_h: vp.screen_h + 2.0 * my,
+                ..*vp
+            };
+            base.paper.set(self.paper.get());
+            base.images_pending.set(false);
+            let _ = base.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            base.ctx
+                .clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+            let _ = base
+                .ctx
+                .set_transform(dpr as f64, 0.0, 0.0, dpr as f64, 0.0, 0.0);
+            base.draw_paper(
+                &wide,
+                wide.screen_w as f64,
+                wide.screen_h as f64,
+                &session.doc,
+            );
+            base.draw_items(session, &wide);
+            self.base_pan.set((vp.pan_x, vp.pan_y));
+            self.base_key
+                .set(if base.images_pending.get() { None } else { key });
+        }
+        let (bx, by) = self.base_pan.get();
+        let ox = ((vp.pan_x - bx - mx) * dpr).round() as f64;
+        let oy = ((vp.pan_y - by - my) * dpr).round() as f64;
+        let _ = self.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        self.ctx
+            .draw_image_with_html_canvas_element(&canvas, ox, oy)
+            .is_ok()
     }
 
     pub fn render(
@@ -87,19 +234,27 @@ impl Renderer {
         canvas_w: f64,
         canvas_h: f64,
     ) {
-        {
-            let mut sc = self.stroke_cache.borrow_mut();
-            sc.retain(|sid, _| session.doc.get_stroke(*sid).is_some());
-        }
-        {
-            let mut ic = self.image_cache.borrow_mut();
-            ic.retain(|aid, _| session.doc.get_asset(*aid).is_some());
-        }
         let dpr = vp.dpr as f64;
+        let _ = self.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        if let Some(canvas) = self.ctx.canvas() {
+            self.ctx
+                .clear_rect(0.0, 0.0, canvas.width() as f64, canvas.height() as f64);
+        }
+        if !self.render_base(session, vp, self.reuse_base.get()) {
+            self.base_key.set(None);
+            {
+                let mut sc = self.stroke_cache.borrow_mut();
+                sc.retain(|sid, _| session.doc.get_stroke(*sid).is_some());
+            }
+            {
+                let mut ic = self.image_cache.borrow_mut();
+                ic.retain(|aid, _| session.doc.get_asset(*aid).is_some());
+            }
+            let _ = self.ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
+            self.draw_paper(vp, canvas_w, canvas_h, &session.doc);
+            self.draw_items(session, vp);
+        }
         let _ = self.ctx.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0);
-        self.clear(canvas_w, canvas_h);
-        self.draw_paper(vp, canvas_w, canvas_h, &session.doc);
-        self.draw_items(session, vp);
         if !preview.is_empty() {
             self.draw_preview(preview, preview_xform, &session.active_brush, vp);
         }
@@ -118,6 +273,9 @@ impl Renderer {
     }
 
     fn draw_paper(&self, vp: &Viewport, canvas_w: f64, canvas_h: f64, doc: &InkDoc) {
+        if !self.paper.get() {
+            return;
+        }
         self.ctx.set_fill_style_str("#f8f6f0");
         self.ctx.fill_rect(0.0, 0.0, canvas_w, canvas_h);
         match doc.background {
@@ -233,7 +391,12 @@ impl Renderer {
 
                                 let revoked = Rc::new(std::cell::Cell::new(false));
 
-                                let canvas_clone = self.ctx.canvas().unwrap();
+                                let canvas_clone = self
+                                    .redraw_target
+                                    .borrow()
+                                    .clone()
+                                    .or_else(|| self.ctx.canvas())
+                                    .unwrap();
                                 let url_clone = url.clone();
                                 let revoked_clone = Rc::clone(&revoked);
                                 let onload =
@@ -272,6 +435,9 @@ impl Renderer {
                                 }
                             });
 
+                            if !entry.img.complete() {
+                                self.images_pending.set(true);
+                            }
                             if entry.img.complete() {
                                 let _ = self.ctx.save();
                                 let m = img.xform;

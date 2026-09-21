@@ -268,6 +268,176 @@ impl StonepenHandle {
     }
 }
 
+/// Page-surface embedding API. These methods are for Rust hosts that embed
+/// Stonepen as a transparent ink layer over their own content: the host owns
+/// scrolling (`set_view`), positions groups of strokes (`set_frames`), and
+/// routes pointer input (`forward_pointer_*`).
+impl StonepenHandle {
+    pub fn set_surface_mode(&mut self, enabled: bool) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().set_surface_mode(enabled);
+        }
+    }
+
+    /// Sets the camera: world point (0, 0) appears at canvas CSS pixel
+    /// (`pan_x`, `pan_y`), scaled by `zoom`.
+    pub fn set_view(&mut self, pan_x: f32, pan_y: f32, zoom: f32) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().set_view(pan_x, pan_y, zoom);
+        }
+    }
+
+    pub fn set_finger_drawing(&mut self, enabled: bool) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().finger_drawing = enabled;
+        }
+    }
+
+    pub fn set_frames(&mut self, frames: &[([u8; 16], f32, f32, f32)]) {
+        if let Some(ref mut runtime) = self.runtime {
+            let frames = frames
+                .iter()
+                .map(|(id, x, y, scale)| {
+                    (
+                        stonepen_core::ids::ItemId::from_bytes(*id),
+                        stonepen_core::xform::Xform2D {
+                            a: *scale,
+                            b: 0.0,
+                            c: 0.0,
+                            d: *scale,
+                            tx: *x,
+                            ty: *y,
+                        },
+                    )
+                })
+                .collect();
+            runtime.app.borrow_mut().set_frames(frames);
+        }
+    }
+
+    /// Frame that subsequent top-level strokes are drawn into.
+    pub fn set_active_frame(&mut self, frame: Option<[u8; 16]>) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().active_frame =
+                frame.map(stonepen_core::ids::ItemId::from_bytes);
+        }
+    }
+
+    /// Frame-local bounds `(frame, min_x, min_y, max_x, max_y)` of every
+    /// frame-parented stroke group.
+    pub fn frame_bounds(&self) -> Vec<([u8; 16], f32, f32, f32, f32)> {
+        let Some(ref runtime) = self.runtime else {
+            return Vec::new();
+        };
+        runtime
+            .app
+            .borrow()
+            .session
+            .doc
+            .frame_bounds()
+            .into_iter()
+            .map(|(id, b)| (id.as_bytes(), b.min_x, b.min_y, b.max_x, b.max_y))
+            .collect()
+    }
+
+    pub fn export_view_svg(&self, x: f32, y: f32, width: f32, height: f32) -> String {
+        let Some(ref runtime) = self.runtime else {
+            return String::new();
+        };
+        stonepen_core::export_svg::export_svg_view(
+            &runtime.app.borrow().session.doc,
+            stonepen_core::BBox::new(x, y, x + width, y + height),
+        )
+    }
+
+    /// Frames of the strokes currently selected (for regrouping).
+    pub fn selected_frames(&self) -> Vec<[u8; 16]> {
+        let Some(ref runtime) = self.runtime else {
+            return Vec::new();
+        };
+        let app = runtime.app.borrow();
+        let doc = &app.session.doc;
+        let mut frames = doc
+            .runtime
+            .sel_items
+            .iter()
+            .filter_map(|id| match doc.get_item(*id) {
+                Some(stonepen_core::item::InkItem::Stroke(s)) => s.parent_id,
+                _ => None,
+            })
+            .filter(|id| doc.is_frame(*id))
+            .map(|id| id.as_bytes())
+            .collect::<Vec<_>>();
+        frames.sort();
+        frames.dedup();
+        frames
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .map(|runtime| {
+                !runtime
+                    .app
+                    .borrow()
+                    .session
+                    .doc
+                    .runtime
+                    .sel_items
+                    .is_empty()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether a pointer gesture is in progress.
+    pub fn is_gesture_active(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .map(|runtime| !matches!(runtime.app.borrow().input, crate::app::InputState::Idle))
+            .unwrap_or(false)
+    }
+
+    /// Runs a named Stonepen command (see `Command::to_id`), such as
+    /// `"delete_selection"` or `"clear_selection"`.
+    pub fn run_command(&mut self, command_id: &str) -> bool {
+        let Some(ref mut runtime) = self.runtime else {
+            return false;
+        };
+        let Some(cmd) = stonepen_core::shortcuts::Command::from_id(command_id) else {
+            return false;
+        };
+        runtime.app.borrow_mut().dispatch_command(cmd);
+        true
+    }
+
+    /// Feeds a pointer-down from the host. Returns whether a gesture started;
+    /// the host should then capture the pointer and forward move/up/cancel.
+    pub fn forward_pointer_down(&mut self, e: &web_sys::PointerEvent) -> bool {
+        match self.runtime {
+            Some(ref mut runtime) => runtime.app.borrow_mut().on_pointer_down(e),
+            None => false,
+        }
+    }
+
+    pub fn forward_pointer_move(&mut self, e: &web_sys::PointerEvent) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().on_pointer_move(e);
+        }
+    }
+
+    pub fn forward_pointer_up(&mut self, e: &web_sys::PointerEvent) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().on_pointer_up(e);
+        }
+    }
+
+    pub fn forward_pointer_cancel(&mut self, e: &web_sys::PointerEvent) {
+        if let Some(ref mut runtime) = self.runtime {
+            runtime.app.borrow_mut().on_pointer_cancel(e);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -15,8 +15,12 @@ pub fn get_canvas(id: &str) -> Result<HtmlCanvasElement, JsValue> {
 }
 
 pub fn get_2d_context(canvas: &HtmlCanvasElement) -> Result<CanvasRenderingContext2d, JsValue> {
+    let options = js_sys::Object::new();
+    if web_sys::window().is_some_and(|window| window.navigator().max_touch_points() > 0) {
+        js_sys::Reflect::set(&options, &"desynchronized".into(), &true.into())?;
+    }
     canvas
-        .get_context("2d")?
+        .get_context_with_context_options("2d", &options)?
         .ok_or_else(|| JsValue::from_str("no 2d context"))?
         .dyn_into::<CanvasRenderingContext2d>()
         .map_err(|_| JsValue::from_str("context is not 2d"))
