@@ -424,7 +424,7 @@ impl InkDoc {
         let aabb = bbox.to_aabb();
         self.runtime
             .item_idx
-            .locate_in_envelope_intersecting(&aabb)
+            .locate_in_envelope_intersecting(aabb)
             .map(|e| e.item_id)
             .collect()
     }

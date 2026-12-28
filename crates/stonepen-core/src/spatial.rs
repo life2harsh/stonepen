@@ -5,7 +5,7 @@ use crate::runtime::IndexedItem;
 
 pub fn rtree_query_bbox(idx: &rstar::RTree<IndexedItem>, bbox: BBox) -> Vec<ItemId> {
     let aabb = bbox.to_aabb();
-    idx.locate_in_envelope_intersecting(&aabb)
+    idx.locate_in_envelope_intersecting(aabb)
         .map(|e| e.item_id)
         .collect()
 }
